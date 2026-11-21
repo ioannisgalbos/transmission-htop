@@ -1,0 +1,4 @@
+# No language packages. System tools only:
+#   bash
+#   transmission-remote  (Transmission client package)
+#   coreutils, awk, tput (ncurses)
