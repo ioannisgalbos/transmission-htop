@@ -1,5 +1,5 @@
 #!/bin/bash
-# transmission-htop - live Transmission progress with htop-style bars
+# transmission-htop - live Transmission view with htop-style bars
 set -uo pipefail
 
 HOST="localhost:9091"
@@ -8,12 +8,14 @@ AUTH=""
 
 usage() {
 cat <<HELP
-transmission-htop - live Transmission progress (htop-style bars)
+transmission-htop - live Transmission view (htop-style bars)
 
 Usage: transmission-htop [options]
 
-Shows every torrent as a progress bar with percent, size and status,
-plus overall download/upload rates. Refreshes in place. Press q to quit.
+Shows every torrent with a progress bar and the same columns as
+transmission-remote -l (ID, Done, Have, ETA, Up, Down, Ratio, Status, Name),
+plus total rates and session stats. Runs full screen like htop and leaves
+your scrollback clean when you quit. Press q to quit.
 
 Options:
   -h, --help          show this help
@@ -26,7 +28,7 @@ Examples:
   transmission-htop -i 2
   transmission-htop -H 192.168.0.138:9091
 
-Requires: transmission-remote, a terminal with ANSI colors.
+Requires: transmission-remote (Transmission 3.x or 4.x), an ANSI terminal.
 HELP
 }
 
@@ -48,107 +50,121 @@ tr_cmd() {
   fi
 }
 
-bar() {
-  local pct=$1 width=$2 filled i
-  (( pct > 100 )) && pct=100
-  (( pct < 0 )) && pct=0
-  filled=$(( pct * width / 100 ))
-  printf '['
-  for ((i=0; i<filled; i++)); do printf '#'; done
-  for ((i=filled; i<width; i++)); do printf '-'; done
-  printf ']'
+term_cols() {
+  local c
+  c=$(stty size 2>/dev/null | awk '{print $2}')
+  [[ -z "$c" || "$c" == 0 ]] && c=$(tput cols 2>/dev/null)
+  echo "${c:-120}"
+}
+term_rows() {
+  local r
+  r=$(stty size 2>/dev/null | awk '{print $1}')
+  [[ -z "$r" || "$r" == 0 ]] && r=$(tput lines 2>/dev/null)
+  echo "${r:-40}"
 }
 
+# Raw escape codes, so it works even when TERM/terminfo is missing.
 cleanup() {
-  tput cnorm 2>/dev/null || true
-  tput rmcup 2>/dev/null || true
+  printf '\033[?25h\033[?1049l'
   stty sane 2>/dev/null || true
 }
-trap cleanup EXIT INT TERM
-tput smcup 2>/dev/null || true
-tput civis 2>/dev/null || true
+trap cleanup EXIT
+trap 'exit 0' INT TERM
+printf '\033[?1049h\033[?25l\033[H\033[2J'
 stty -echo -icanon time 0 min 0 2>/dev/null || true
 
 while true; do
-  ch=$(dd bs=1 count=1 2>/dev/null || true)
-  case "$ch" in q|Q) break ;; esac
+  cols=$(term_cols)
+  rows=$(term_rows)
 
-  cols=$(tput cols 2>/dev/null || echo 80)
-  barw=30
-  (( cols < 72 )) && barw=20
-
-  list=$(tr_cmd -l 2>&1) || list="ERROR"
-  stats=$(tr_cmd -si 2>/dev/null || true)
-  down=$(printf '%s\n' "$stats" | awk -F: '/Download speed/{gsub(/^ +| .*$/,"",$2); print $2; exit}')
-  up=$(printf '%s\n' "$stats" | awk -F: '/Upload speed/{gsub(/^ +| .*$/,"",$2); print $2; exit}')
-  down=${down:-0}
-  up=${up:-0}
-
-  # unit from the same lines (KB/s, MB/s, ...)
-  down_u=$(printf '%s\n' "$stats" | awk -F: '/Download speed/{print $2; exit}' | awk '{print $2}')
-  up_u=$(printf '%s\n' "$stats" | awk -F: '/Upload speed/{print $2; exit}' | awk '{print $2}')
-  down_u=${down_u:-B/s}
-  up_u=${up_u:-B/s}
+  list=$(tr_cmd -l 2>&1) || list="ERROR $list"
+  sess=$(tr_cmd -st 2>/dev/null | awk '/CURRENT SESSION/{f=1;next} /^$/{f=0} f' | \
+    awk -F': *' '/Uploaded/{u=$2} /Downloaded/{d=$2} /Ratio/{r=$2} END{printf "Session: up %s  down %s  ratio %s", u, d, r}')
 
   {
-    printf '\033[H\033[J'
-    printf '\033[1;36m transmission-htop\033[0m  %s   q=quit\n' "$(date '+%H:%M:%S')"
-    printf ' Down \033[1;32m%s %s\033[0m   Up \033[1;33m%s %s\033[0m   %s\n' \
-      "$down" "$down_u" "$up" "$up_u" "$HOST"
-    printf '──────────────────────────────────────────────────────────────\n'
-
-    if [[ "$list" == ERROR* ]] || [[ "$list" == *"Couldn't"* ]] || [[ "$list" == *"Failed"* ]]; then
-      printf ' Cannot reach Transmission at %s\n %s\n' "$HOST" "$list"
+    printf '\033[H'
+    if [[ "$list" == ERROR* || "$list" == *"Couldn't"* || "$list" == *"Failed"* ]]; then
+      printf '\033[1;36m transmission-htop\033[0m  %s   q=quit\033[K\n' "$(date '+%H:%M:%S')"
+      printf ' Cannot reach Transmission at %s\033[K\n %s\033[K\n' "$HOST" "$list"
     else
-      printf '%s\n' "$list" | awk -v barw="$barw" '
+      printf '%s\n' "$list" | awk -v cols="$cols" -v rows="$rows" -v host="$HOST" \
+        -v now="$(date '+%H:%M:%S')" -v sess="$sess" '
         function bar(pct, w,   f,i,s) {
           if (pct > 100) pct = 100
           if (pct < 0) pct = 0
-          f = int(pct * w / 100)
+          f = int(pct * w / 100 + 0.5)
           s = "["
           for (i = 0; i < f; i++) s = s "#"
           for (i = f; i < w; i++) s = s "-"
           return s "]"
         }
-        NR == 1 { next }
-        $1 == "Sum:" { next }
+        function trim(s) { gsub(/^ +| +$/, "", s); return s }
+        function color(st) {
+          if (st ~ /Down/) return "\033[1;32m"
+          if (st ~ /Seed|Up/) return "\033[1;33m"
+          if (st ~ /Finished/) return "\033[1;34m"
+          if (st ~ /Stopped/) return "\033[0;37m"
+          if (st ~ /Verif|Queue|Will/) return "\033[1;35m"
+          if (st ~ /Idle/) return "\033[0;36m"
+          return "\033[0m"
+        }
+        function kb(v) {
+          v += 0
+          if (v >= 1024) return sprintf("%.1f MB/s", v / 1024)
+          return sprintf("%.1f kB/s", v)
+        }
+        NR == 1 {
+          hdr = $0
+          p_eta = index(hdr, "ETA"); p_st = index(hdr, "Status"); p_name = index(hdr, "Name")
+          next
+        }
+        $1 == "Sum:" { sumup = $(NF-1); sumdown = $NF; next }
         {
-          id = $1
-          done = $2
-          gsub(/%/, "", done)
-          pct = int(done + 0)
-
-          # Have + unit are $3 $4 when Have is like "11.80" "GB"
-          # ETA can be "Done", "Unknown", "1 days", "2 hrs", ...
-          # Find status keyword, name is the rest after it.
-          status = "?"
-          name_at = 0
-          for (i = 1; i <= NF; i++) {
-            if ($i == "Seeding" || $i == "Downloading" || $i == "Idle" ||
-                $i == "Stopped" || $i == "Verifying" || $i == "Queued") {
-              status = $i
-              name_at = i + 1
-              break
-            }
+          n++
+          id[n] = $1; sub(/\*$/, "", id[n])
+          err[n] = ($1 ~ /\*$/)
+          d = $2; gsub(/%/, "", d); done[n] = (d == "n/a" ? 0 : d + 0)
+          have[n] = $3 " " $4
+          mid = trim(substr($0, p_eta, p_st - p_eta))
+          k = split(mid, t, / +/)
+          ratio[n] = t[k]; dn[n] = t[k-1]; up[n] = t[k-2]
+          e = ""; for (i = 1; i <= k - 3; i++) e = (e == "" ? t[i] : e " " t[i])
+          eta[n] = e
+          status[n] = trim(substr($0, p_st, p_name - p_st))
+          name[n] = substr($0, p_name)
+          if (status[n] ~ /Down/) cnt_dl++; else if (status[n] ~ /Seed|Up/) cnt_seed++
+        }
+        END {
+          barw = (cols >= 150) ? 20 : (cols >= 110 ? 12 : 8)
+          printf "\033[1;36m transmission-htop\033[0m  %s   %s   \033[2mq=quit\033[0m\033[K\n", now, host
+          printf " Down \033[1;32m%s\033[0m   Up \033[1;33m%s\033[0m   Torrents %d (%d downloading, %d seeding)\033[K\n", \
+            kb(sumdown), kb(sumup), n, cnt_dl, cnt_seed
+          printf " \033[2m%s\033[0m\033[K\n", sess
+          fixed = sprintf(" %4s  %-" (barw + 2) "s %4s  %9s  %-9s %10s %10s %6s  %-12s ", \
+            "ID", "Progress", "Done", "Have", "ETA", "Up", "Down", "Ratio", "Status")
+          namew = cols - length(fixed) - 1; if (namew < 10) namew = 10
+          printf "\033[7m%s%-" namew "s\033[0m\033[K\n", fixed, "Name"
+          maxr = rows - 5
+          for (j = 1; j <= n && j <= maxr; j++) {
+            c = color(status[j])
+            nm = name[j]; if (length(nm) > namew) nm = substr(nm, 1, namew - 1) "~"
+            printf " %4s%s %s %3d%%  %9s  %-9s %10s %10s %6s  %s%-12s\033[0m %s\033[K\n", \
+              id[j], (err[j] ? "\033[1;31m*\033[0m" : " "), \
+              c bar(done[j], barw) "\033[0m", done[j], have[j], eta[j], \
+              kb(up[j]), kb(dn[j]), ratio[j], c, status[j], nm
           }
-          name = ""
-          if (name_at > 0) {
-            for (i = name_at; i <= NF; i++) {
-              name = (name == "" ? $i : name " " $i)
-            }
-          }
-          have = $3 " " $4
-          printf " %3s  %s %3d%%  %-12s %-12s  %s\n", id, bar(pct, barw), pct, have, status, substr(name, 1, 48)
+          if (n > maxr) printf " \033[2m... %d more (enlarge the window)\033[0m\033[K\n", n - maxr
         }
       '
     fi
+    printf '\033[J'
   }
 
   # sleep in small slices so q is responsive
   end=$(( SECONDS + INTERVAL ))
   while (( SECONDS < end )); do
     ch=$(dd bs=1 count=1 2>/dev/null || true)
-    case "$ch" in q|Q) break 2 ;; esac
+    case "$ch" in q|Q) exit 0 ;; esac
     sleep 0.2 2>/dev/null || sleep 1
   done
 done

@@ -52,4 +52,4 @@ On sentinel, Transmission listens on port 9091 on the LAN. Running the tool on t
 
 ## How it works
 
-It calls `transmission-remote -l` and `transmission-remote -si` in a loop and draws bars with plain ASCII (`#` / `-`) so it works over SSH without fancy fonts.
+It calls `transmission-remote -l` and `-st` in a loop, shows the same columns as `-l` (ID, Done, Have, ETA, Up, Down, Ratio, Status, Name) with a progress bar, and draws on the alternate screen like htop, so nothing is left in your scrollback when you quit. Bars use plain ASCII (`#` / `-`) so it works over SSH without fancy fonts.
