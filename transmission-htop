@@ -14,8 +14,9 @@ Usage: transmission-htop [options]
 
 Shows every torrent with a progress bar and the same columns as
 transmission-remote -l (ID, Done, Have, ETA, Up, Down, Ratio, Status, Name),
-plus total rates and session stats. Runs full screen like htop and leaves
-your scrollback clean when you quit. Press q to quit.
+plus how much each torrent has uploaded, total rates and session stats.
+Runs full screen like htop and leaves your scrollback clean when you quit.
+Press q to quit.
 
 Options:
   -h, --help          show this help
@@ -80,6 +81,14 @@ while true; do
   list=$(tr_cmd -l 2>&1) || list="ERROR $list"
   sess=$(tr_cmd -st 2>/dev/null | awk '/CURRENT SESSION/{f=1;next} /^$/{f=0} f' | \
     awk -F': *' '/Uploaded/{u=$2} /Downloaded/{d=$2} /Ratio/{r=$2} END{printf "Session: up %s  down %s  ratio %s", u, d, r}')
+  uploads=$(tr_cmd -t all -i 2>/dev/null | awk '
+    $1 == "Id:" { id = $2 }
+    $1 == "Uploaded:" {
+      u = $2
+      if (NF >= 3 && $2 != "None") u = $2 " " $3
+      print id "\t" u
+    }
+  ')
 
   {
     printf '\033[H'
@@ -88,7 +97,7 @@ while true; do
       printf ' Cannot reach Transmission at %s\033[K\n %s\033[K\n' "$HOST" "$list"
     else
       printf '%s\n' "$list" | awk -v cols="$cols" -v rows="$rows" -v host="$HOST" \
-        -v now="$(date '+%H:%M:%S')" -v sess="$sess" '
+        -v now="$(date '+%H:%M:%S')" -v sess="$sess" -v uploads="$uploads" '
         function bar(pct, w,   f,i,s) {
           if (pct > 100) pct = 100
           if (pct < 0) pct = 0
@@ -113,6 +122,13 @@ while true; do
           if (v >= 1024) return sprintf("%.1f MB/s", v / 1024)
           return sprintf("%.1f kB/s", v)
         }
+        BEGIN {
+          nup = split(uploads, lines, "\n")
+          for (i = 1; i <= nup; i++) {
+            p = index(lines[i], "\t")
+            if (p) upl[substr(lines[i], 1, p - 1)] = substr(lines[i], p + 1)
+          }
+        }
         NR == 1 {
           hdr = $0
           p_eta = index(hdr, "ETA"); p_st = index(hdr, "Status"); p_name = index(hdr, "Name")
@@ -132,6 +148,7 @@ while true; do
           eta[n] = e
           status[n] = trim(substr($0, p_st, p_name - p_st))
           name[n] = substr($0, p_name)
+          uploaded[n] = (id[n] in upl ? upl[id[n]] : "-")
           if (status[n] ~ /Down/) cnt_dl++; else if (status[n] ~ /Seed|Up/) cnt_seed++
         }
         END {
@@ -140,17 +157,17 @@ while true; do
           printf " Down \033[1;32m%s\033[0m   Up \033[1;33m%s\033[0m   Torrents %d (%d downloading, %d seeding)\033[K\n", \
             kb(sumdown), kb(sumup), n, cnt_dl, cnt_seed
           printf " \033[2m%s\033[0m\033[K\n", sess
-          fixed = sprintf(" %4s  %-" (barw + 2) "s %4s  %9s  %-9s %10s %10s %6s  %-12s ", \
-            "ID", "Progress", "Done", "Have", "ETA", "Up", "Down", "Ratio", "Status")
+          fixed = sprintf(" %4s  %-" (barw + 2) "s %4s  %9s  %10s  %-9s %10s %10s %6s  %-12s ", \
+            "ID", "Progress", "Done", "Have", "Uploaded", "ETA", "Up", "Down", "Ratio", "Status")
           namew = cols - length(fixed) - 1; if (namew < 10) namew = 10
           printf "\033[7m%s%-" namew "s\033[0m\033[K\n", fixed, "Name"
           maxr = rows - 5
           for (j = 1; j <= n && j <= maxr; j++) {
             c = color(status[j])
             nm = name[j]; if (length(nm) > namew) nm = substr(nm, 1, namew - 1) "~"
-            printf " %4s%s %s %3d%%  %9s  %-9s %10s %10s %6s  %s%-12s\033[0m %s\033[K\n", \
+            printf " %4s%s %s %3d%%  %9s  %10s  %-9s %10s %10s %6s  %s%-12s\033[0m %s\033[K\n", \
               id[j], (err[j] ? "\033[1;31m*\033[0m" : " "), \
-              c bar(done[j], barw) "\033[0m", done[j], have[j], eta[j], \
+              c bar(done[j], barw) "\033[0m", done[j], have[j], uploaded[j], eta[j], \
               kb(up[j]), kb(dn[j]), ratio[j], c, status[j], nm
           }
           if (n > maxr) printf " \033[2m... %d more (enlarge the window)\033[0m\033[K\n", n - maxr
